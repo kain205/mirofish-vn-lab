@@ -31,7 +31,8 @@ error()   { printf "${RED}  [-]${RESET} %s\n" "$*"; }
 header()  { printf "\n${BOLD}  === %s ===${RESET}\n\n" "$*"; }
 
 check_port() {
-    lsof -iTCP:"$1" -sTCP:LISTEN -t &>/dev/null
+    lsof -iTCP:"$1" -sTCP:LISTEN -t &>/dev/null ||
+        (exec 3<>"/dev/tcp/127.0.0.1/$1") &>/dev/null
 }
 
 kill_port() {

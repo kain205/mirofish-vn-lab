@@ -510,7 +510,17 @@ class SimulationConfigGenerator:
 
                 # Try to parse JSON
                 try:
-                    return json.loads(content)
+                    parsed = json.loads(content)
+                    if not isinstance(parsed, dict):
+                        last_error = ValueError(
+                            f"LLM returned {type(parsed).__name__}; expected a JSON object"
+                        )
+                        logger.warning(
+                            f"Unexpected JSON shape (attempt {attempt+1}): "
+                            f"{type(parsed).__name__}, retrying"
+                        )
+                        continue
+                    return parsed
                 except json.JSONDecodeError as e:
                     logger.warning(f"JSON parsing failed (attempt {attempt+1}): {str(e)[:80]}")
 
