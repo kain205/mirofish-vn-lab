@@ -28,12 +28,14 @@ from typing import Dict, Any, List, Optional
 from wonderwall.social_agent.belief_state import (
     BeliefState,
     extract_topics_from_requirement,
+    extract_topics_fallback,
     inject_belief_context,
 )
 from wonderwall.social_agent.round_analyzer import (
     RoundAnalyzer,
     SimulationTrajectory,
 )
+from wonderwall.timing import emit as emit_timing, started as timing_started
 
 # Global variables: used for signal handling
 _shutdown_event = None
@@ -453,6 +455,23 @@ class RedditSimulationRunner:
     def _get_db_path(self) -> str:
         """Get database path"""
         return os.path.join(self.simulation_dir, "reddit_simulation.db")
+
+    def _append_runner_event(self, event: Dict[str, Any]) -> None:
+        """Publish progress for the parent runner while IPC stays alive."""
+        actions_dir = os.path.join(self.simulation_dir, "reddit")
+        os.makedirs(actions_dir, exist_ok=True)
+        event_path = os.path.join(actions_dir, "actions.jsonl")
+        with open(event_path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+    @staticmethod
+    def _trace_count(db_path: str) -> int:
+        try:
+            with sqlite3.connect(db_path) as connection:
+                row = connection.execute("SELECT COUNT(*) FROM trace").fetchone()
+                return int(row[0]) if row else 0
+        except (sqlite3.Error, OSError):
+            return 0
     
     def _create_model(self):
         """
@@ -552,10 +571,55 @@ class RedditSimulationRunner:
         
         return active_agents
 
-    def _init_belief_system(self):
+    async def _init_belief_system(self):
         """Initialize belief states for all agents from simulation config."""
         simulation_req = self.config.get("simulation_requirement", "")
-        self.topics = extract_topics_from_requirement(simulation_req)
+        topic_timeout = float(
+            os.environ.get("WONDERWALL_TOPIC_TIMEOUT_SECONDS", "20")
+        )
+        stage_started = timing_started()
+        emit_timing(
+            "belief.initialize.start",
+            timeout_s=topic_timeout + 2,
+            model=os.environ.get("LLM_MODEL_NAME"),
+            provider=os.environ.get("LLM_PROVIDER", "openai"),
+            retry_count=0,
+        )
+        try:
+            # ``extract_topics_from_requirement`` uses the synchronous OpenAI
+            # client. Running it directly here used to block the asyncio event
+            # loop for its 300s request timeout plus SDK retries, freezing the
+            # whole simulation at round 0. Keep it off-loop and bounded.
+            self.topics = await asyncio.wait_for(
+                asyncio.to_thread(
+                    extract_topics_from_requirement,
+                    simulation_req,
+                    request_timeout=topic_timeout,
+                    max_retries=0,
+                ),
+                timeout=topic_timeout + 2,
+            )
+            emit_timing(
+                "belief.initialize.finish",
+                start=stage_started,
+                response_type=type(self.topics).__name__,
+                topic_count=len(self.topics),
+            )
+        except Exception as exc:
+            self.topics = extract_topics_fallback(simulation_req)
+            emit_timing(
+                "belief.initialize.fallback",
+                start=stage_started,
+                exception=type(exc).__name__,
+                response_type=type(self.topics).__name__,
+                topic_count=len(self.topics),
+            )
+            logging.getLogger(__name__).warning(
+                "Belief topic extraction failed or timed out after %.1fs; "
+                "using deterministic topics (%s)",
+                topic_timeout + 2,
+                type(exc).__name__,
+            )
         print(f"  Belief tracking topics: {self.topics}")
 
         self.round_analyzer = RoundAnalyzer(self.topics)
@@ -643,16 +707,34 @@ class RedditSimulationRunner:
             print(f"Error: Profile file not found: {profile_path}")
             return
         
+        graph_started = timing_started()
+        emit_timing("runner.agent_graph.start", agent_count=len(
+            self.config.get("agent_configs", [])))
         self.agent_graph = await generate_reddit_agent_graph(
             profile_path=profile_path,
             model=model,
             available_actions=self.AVAILABLE_ACTIONS,
+        )
+        emit_timing(
+            "runner.agent_graph.finish",
+            start=graph_started,
+            response_type=type(self.agent_graph).__name__,
         )
         
         db_path = self._get_db_path()
         if os.path.exists(db_path):
             os.remove(db_path)
             print(f"Deleted old database: {db_path}")
+        actions_dir = os.path.join(self.simulation_dir, "reddit")
+        os.makedirs(actions_dir, exist_ok=True)
+        # This runner has no resume mode; every invocation creates a fresh DB
+        # and therefore a fresh progress log as well.
+        with open(
+            os.path.join(actions_dir, "actions.jsonl"),
+            "w",
+            encoding="utf-8",
+        ):
+            pass
         
         print("Creating Wonderwall environment...")
         self.env = wonderwall.make(
@@ -662,12 +744,15 @@ class RedditSimulationRunner:
             semaphore=60,  # Concurrent LLM requests (increase for faster APIs)
         )
         
+        reset_started = timing_started()
+        emit_timing("runner.environment_reset.start")
         await self.env.reset()
+        emit_timing("runner.environment_reset.finish", start=reset_started)
         print("Environment initialization complete\n")
 
         # Initialize belief tracking system
         print("Initializing belief tracking system...")
-        self._init_belief_system()
+        await self._init_belief_system()
 
         # Initialize IPC handler
         self.ipc_handler = IPCHandler(self.simulation_dir, self.env, self.agent_graph)
@@ -701,12 +786,24 @@ class RedditSimulationRunner:
                     print(f"  Warning: Unable to create initial post for Agent {agent_id}: {e}")
             
             if initial_actions:
+                initial_started = timing_started()
+                emit_timing(
+                    "runner.initial_actions.start",
+                    agent_count=len(initial_actions),
+                )
                 await self.env.step(initial_actions)
+                emit_timing(
+                    "runner.initial_actions.finish",
+                    start=initial_started,
+                    agent_count=len(initial_actions),
+                )
                 print(f"  Published {len(initial_actions)} initial posts")
         
         # Main simulation loop
         print("\nStarting simulation loop...")
         start_time = datetime.now()
+        time_started = timing_started()
+        emit_timing("runner.simulation_loop.start", total_rounds=total_rounds)
         
         for round_num in range(total_rounds):
             # Surface round number to subprocess LLM calls for Langfuse metadata
@@ -721,6 +818,18 @@ class RedditSimulationRunner:
             )
             
             if not active_agents:
+                emit_timing(
+                    "runner.round_step.skipped",
+                    agent_count=0,
+                    reason="no_active_agents",
+                )
+                self._append_runner_event({
+                    "event_type": "round_end",
+                    "round": round_num + 1,
+                    "simulated_hours": (round_num + 1) * minutes_per_round / 60,
+                    "total_actions": self._trace_count(db_path),
+                    "active_agents": 0,
+                })
                 continue
             
             actions = {
@@ -728,11 +837,28 @@ class RedditSimulationRunner:
                 for _, agent in active_agents
             }
             
+            round_started = timing_started()
+            emit_timing(
+                "runner.round_step.start",
+                agent_count=len(actions),
+            )
             await self.env.step(actions)
+            emit_timing(
+                "runner.round_step.finish",
+                start=round_started,
+                agent_count=len(actions),
+            )
 
             # Run belief updates and round analysis
             active_ids = [aid for aid, _ in active_agents]
             self._run_round_analysis(db_path, active_ids, round_num)
+            self._append_runner_event({
+                "event_type": "round_end",
+                "round": round_num + 1,
+                "simulated_hours": (round_num + 1) * minutes_per_round / 60,
+                "total_actions": self._trace_count(db_path),
+                "active_agents": len(active_agents),
+            })
 
             if (round_num + 1) % 10 == 0 or round_num == 0:
                 elapsed = (datetime.now() - start_time).total_seconds()
@@ -743,6 +869,19 @@ class RedditSimulationRunner:
                       f"- elapsed: {elapsed:.1f}s")
         
         total_elapsed = (datetime.now() - start_time).total_seconds()
+        total_actions = self._trace_count(db_path)
+        self._append_runner_event({
+            "event_type": "simulation_end",
+            "total_rounds": total_rounds,
+            "total_actions": total_actions,
+            "elapsed_seconds": round(total_elapsed, 3),
+        })
+        emit_timing(
+            "runner.simulation_loop.finish",
+            start=time_started,
+            total_rounds=total_rounds,
+            total_actions=total_actions,
+        )
         print(f"\nSimulation loop completed!")
         print(f"  - Total elapsed: {total_elapsed:.1f}s")
         print(f"  - Database: {db_path}")
@@ -762,6 +901,8 @@ class RedditSimulationRunner:
             print("=" * 60)
             
             self.ipc_handler.update_status("alive")
+            command_wait_started = timing_started()
+            emit_timing("runner.command_wait.start")
             
             # Command waiting loop (using global _shutdown_event)
             try:
@@ -781,11 +922,18 @@ class RedditSimulationRunner:
             except Exception as e:
                 print(f"\nCommand processing error: {e}")
 
+            emit_timing(
+                "runner.command_wait.finish",
+                start=command_wait_started,
+            )
             print("\nShutting down environment...")
         
         # Close environment
         self.ipc_handler.update_status("stopped")
+        close_started = timing_started()
+        emit_timing("runner.environment_close.start")
         await self.env.close()
+        emit_timing("runner.environment_close.finish", start=close_started)
         
         print("Environment closed")
         print("=" * 60)
@@ -865,4 +1013,3 @@ if __name__ == "__main__":
         pass
     finally:
         print("Simulation process exited")
-

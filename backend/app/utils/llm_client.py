@@ -77,7 +77,8 @@ def create_llm_client(
     api_key: Optional[str] = None,
     base_url: Optional[str] = None,
     model: Optional[str] = None,
-    timeout: float = 300.0
+    timeout: float = 300.0,
+    max_retries: int = 2,
 ) -> "LLMClient | ClaudeCodeClient":
     """
     Factory: returns ClaudeCodeClient when LLM_PROVIDER=claude-code,
@@ -86,7 +87,13 @@ def create_llm_client(
     if Config.LLM_PROVIDER == 'claude-code':
         from .claude_code_client import ClaudeCodeClient
         return ClaudeCodeClient(model=model, timeout=timeout)
-    return LLMClient(api_key=api_key, base_url=base_url, model=model, timeout=timeout)
+    return LLMClient(
+        api_key=api_key,
+        base_url=base_url,
+        model=model,
+        timeout=timeout,
+        max_retries=max_retries,
+    )
 
 
 def create_smart_llm_client(timeout: float = 300.0) -> "LLMClient | ClaudeCodeClient":
@@ -135,7 +142,8 @@ class LLMClient:
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
         model: Optional[str] = None,
-        timeout: float = 300.0
+        timeout: float = 300.0,
+        max_retries: int = 2,
     ):
         self.api_key = api_key or Config.LLM_API_KEY
         self.base_url = base_url or Config.LLM_BASE_URL
@@ -148,6 +156,7 @@ class LLMClient:
             api_key=self.api_key,
             base_url=self.base_url,
             timeout=timeout,
+            max_retries=max_retries,
             default_headers={
                 'HTTP-Referer': 'https://www.miroshark.xyz/',
                 'X-OpenRouter-Title': 'MiroShark - Simulate anything, for $1 & less than 10 min.',

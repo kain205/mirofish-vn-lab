@@ -15,6 +15,7 @@ import json
 from datetime import datetime
 
 from wonderwall.social_platform.typing import RecsysType
+from wonderwall.timing import emit as emit_timing, started as timing_started
 
 
 class PlatformUtils:
@@ -200,6 +201,12 @@ class PlatformUtils:
         If only the trace table needs to record time, use the entry time into
         _record_trace as the time for the trace record.
         """
+        persist_started = timing_started()
+        emit_timing(
+            "platform.action_persistence.start",
+            agent_id=user_id,
+            tool_name=action_type,
+        )
         if self.recsys_type == RecsysType.REDDIT:
             current_time = self.sandbox_clock.time_transfer(
                 datetime.now(), self.start_time)
@@ -214,6 +221,13 @@ class PlatformUtils:
             trace_insert_query,
             (user_id, current_time, action_type, action_info_str),
             commit=True,
+        )
+        emit_timing(
+            "platform.action_persistence.finish",
+            start=persist_started,
+            agent_id=user_id,
+            tool_name=action_type,
+            response_type="sqlite_trace",
         )
 
     def _check_self_post_rating(self, post_id, user_id):

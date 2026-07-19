@@ -27,6 +27,7 @@ from wonderwall.social_platform.channel import Channel
 from wonderwall.social_platform.platform import Platform
 from wonderwall.social_platform.typing import (ActionType, DefaultPlatformType,
                                           RecsysType)
+from wonderwall.timing import emit as emit_timing, started as timing_started
 
 # Create log directory if it doesn't exist
 log_dir = "./log"
@@ -183,13 +184,86 @@ class WonderwallEnv:
     async def reset(self) -> None:
         r"""Start the platform and sign up the agents."""
         self.platform_task = asyncio.create_task(self.platform.running())
+        reset_started = timing_started()
+        emit_timing("environment.agent_signup.start")
         self.agent_graph = await generate_custom_agents(
             channel=self.channel, agent_graph=self.agent_graph)
+        emit_timing(
+            "environment.agent_signup.finish",
+            start=reset_started,
+            response_type=type(self.agent_graph).__name__,
+        )
 
     async def _perform_llm_action(self, agent):
         r"""Send the request to the llm model and execute the action."""
+        agent_id = getattr(agent, "social_agent_id", None)
+        timeout = float(
+            os.environ.get("WONDERWALL_AGENT_TIMEOUT_SECONDS", "60")
+        )
+        action_started = timing_started()
+        model_backend = getattr(agent, "model_backend", None)
+        model = getattr(model_backend, "model_type", None)
+        provider = "openrouter" if "openrouter" in os.environ.get(
+            "OPENAI_API_BASE_URL", ""
+        ) else "openai-compatible"
+        emit_timing(
+            "environment.agent_decision.start",
+            agent_id=agent_id,
+            model=str(model) if model is not None else None,
+            provider=provider,
+            timeout_s=timeout,
+        )
         async with self.llm_semaphore:
-            return await agent.perform_action_by_llm()
+            try:
+                result = await asyncio.wait_for(
+                    agent.perform_action_by_llm(),
+                    timeout=timeout,
+                )
+                emit_timing(
+                    "environment.agent_decision.finish",
+                    start=action_started,
+                    agent_id=agent_id,
+                    model=str(model) if model is not None else None,
+                    response_type=type(result).__name__,
+                    timeout_s=timeout,
+                )
+                return result
+            except asyncio.TimeoutError as exc:
+                emit_timing(
+                    "environment.agent_decision.timeout",
+                    start=action_started,
+                    agent_id=agent_id,
+                    model=str(model) if model is not None else None,
+                    exception=type(exc).__name__,
+                    timeout_s=timeout,
+                )
+                env_log.error(
+                    "Agent %s decision timed out after %.1fs; recording a "
+                    "timeout fallback no-op so the round can continue",
+                    agent_id,
+                    timeout,
+                )
+                fallback_started = timing_started()
+                try:
+                    fallback = await asyncio.wait_for(
+                        agent.perform_action_by_data(ActionType.DO_NOTHING),
+                        timeout=5,
+                    )
+                    emit_timing(
+                        "environment.agent_timeout_noop.finish",
+                        start=fallback_started,
+                        agent_id=agent_id,
+                        response_type=type(fallback).__name__,
+                        exception=type(exc).__name__,
+                    )
+                except Exception as fallback_exc:
+                    emit_timing(
+                        "environment.agent_timeout_noop.error",
+                        start=fallback_started,
+                        agent_id=agent_id,
+                        exception=type(fallback_exc).__name__,
+                    )
+                return exc
 
     async def _perform_interview_action(self, agent, interview_prompt: str):
         r"""Send the request to the llm model and execute the interview."""
@@ -221,7 +295,13 @@ class WonderwallEnv:
             for a in actions.values()
         )
         if not all_interview and hasattr(self.platform, 'update_rec_table'):
+            rec_started = timing_started()
+            emit_timing("environment.recommendations.start")
             await self.platform.update_rec_table()
+            emit_timing(
+                "environment.recommendations.finish",
+                start=rec_started,
+            )
             env_log.info("update rec table.")
 
         # Create tasks for both manual and LLM actions
@@ -258,7 +338,23 @@ class WonderwallEnv:
                     tasks.append(self._perform_llm_action(agent))
 
         # Execute all tasks concurrently
-        await asyncio.gather(*tasks)
+        gather_started = timing_started()
+        emit_timing("environment.action_gather.start", task_count=len(tasks))
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        exceptions = sum(isinstance(result, BaseException) for result in results)
+        emit_timing(
+            "environment.action_gather.finish",
+            start=gather_started,
+            task_count=len(tasks),
+            exception_count=exceptions,
+            response_type=type(results).__name__,
+        )
+        if exceptions:
+            env_log.error(
+                "%s of %s environment actions returned exceptions",
+                exceptions,
+                len(tasks),
+            )
         env_log.info("performed all actions.")
 
         # Update the clock for time-step-based simulations

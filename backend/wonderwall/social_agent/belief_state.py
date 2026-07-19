@@ -404,7 +404,12 @@ def _confidence_label(confidence: float) -> str:
         return "very low — actively seeking perspective"
 
 
-def extract_topics_from_requirement(simulation_requirement: str) -> List[str]:
+def extract_topics_from_requirement(
+    simulation_requirement: str,
+    *,
+    request_timeout: float = 20.0,
+    max_retries: int = 0,
+) -> List[str]:
     """Extract key debate topics from a simulation requirement.
 
     Tries LLM extraction first (precise, deduplicated), falls back to
@@ -413,9 +418,25 @@ def extract_topics_from_requirement(simulation_requirement: str) -> List[str]:
     Returns 2-4 topic strings that agents can hold positions on.
     """
     # Try LLM extraction
+    from wonderwall.timing import emit as emit_timing, started as timing_started
+
+    request_started = timing_started()
+    llm = None
     try:
         from app.utils.llm_client import create_llm_client
-        llm = create_llm_client()
+        llm = create_llm_client(
+            timeout=request_timeout,
+            max_retries=max_retries,
+        )
+        emit_timing(
+            "belief.topic_model.start",
+            model=getattr(llm, "model", None),
+            provider="openrouter"
+            if "openrouter" in (getattr(llm, "base_url", "") or "")
+            else "openai-compatible",
+            timeout_s=request_timeout,
+            retry_count=max_retries,
+        )
         result = llm.chat(
             messages=[
                 {
@@ -450,9 +471,36 @@ def extract_topics_from_requirement(simulation_requirement: str) -> List[str]:
                         seen.add(t.lower())
                         clean.append(t)
                 if clean:
+                    emit_timing(
+                        "belief.topic_model.finish",
+                        start=request_started,
+                        model=getattr(llm, "model", None),
+                        response_type=type(result).__name__,
+                        retry_count=max_retries,
+                    )
                     return clean[:4]
-    except Exception:
-        pass
+    except Exception as exc:
+        emit_timing(
+            "belief.topic_model.error",
+            start=request_started,
+            model=getattr(llm, "model", None),
+            exception=type(exc).__name__,
+            retry_count=max_retries,
+            timeout_s=request_timeout,
+        )
+
+    emit_timing(
+        "belief.topic_model.fallback",
+        start=request_started,
+        model=getattr(llm, "model", None),
+        response_type=type(locals().get("result")).__name__,
+        retry_count=max_retries,
+    )
+    return extract_topics_fallback(simulation_requirement)
+
+
+def extract_topics_fallback(simulation_requirement: str) -> List[str]:
+    """Extract deterministic topic proxies without any network call."""
 
     # Fallback: simple extraction
     stopwords = {

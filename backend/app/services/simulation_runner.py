@@ -635,6 +635,15 @@ class SimulationRunner:
         graph_updater = None
         if graph_memory_enabled:
             graph_updater = GraphMemoryManager.get_updater(state.simulation_id)
+
+        # A fresh subprocess truncates its platform log. If the monitor saw a
+        # previous run's file before that truncation, its saved offset points
+        # past the new events and completion would be missed again.
+        try:
+            if os.path.getsize(log_path) < position:
+                position = 0
+        except OSError:
+            return position
         
         try:
             with open(log_path, 'r', encoding='utf-8') as f:
@@ -1906,4 +1915,3 @@ class SimulationRunner:
             results = results[:limit]
         
         return results
-

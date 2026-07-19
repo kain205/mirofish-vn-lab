@@ -37,6 +37,7 @@ from wonderwall.social_agent.agent_environment import SocialEnvironment
 from wonderwall.social_platform import Channel
 from wonderwall.social_platform.config import UserInfo
 from wonderwall.social_platform.typing import ActionType
+from wonderwall.timing import emit as emit_timing, started as timing_started
 
 if TYPE_CHECKING:
     from wonderwall.social_agent import AgentGraph
@@ -241,13 +242,45 @@ class SocialAgent(ChatAgent):
         kwargs.pop("num_tokens", None)
 
         start = _time.time()
+        timing_start = timing_started()
         error_msg = None
         result = None
+        backend = getattr(self, "model_backend", None)
+        model_name = getattr(backend, "model_type", None)
+        request_timeout = getattr(backend, "_timeout", None)
+        sdk_retries = getattr(backend, "_max_retries", None)
+        emit_timing(
+            "camel.model_request.start",
+            agent_id=self.social_agent_id,
+            model=str(model_name) if model_name is not None else None,
+            provider="openrouter" if "openrouter" in base_url else "openai-compatible",
+            timeout_s=request_timeout,
+            retry_count=sdk_retries,
+            camel_retry_limit=getattr(self, "retry_attempts", None),
+        )
         try:
             result = await super()._aget_model_response(filtered, *args, **kwargs)
+            emit_timing(
+                "camel.model_request.finish",
+                start=timing_start,
+                agent_id=self.social_agent_id,
+                model=str(model_name) if model_name is not None else None,
+                response_type=type(result).__name__,
+                timeout_s=request_timeout,
+                retry_count=sdk_retries,
+            )
             return result
         except Exception as e:
             error_msg = str(e)
+            emit_timing(
+                "camel.model_request.error",
+                start=timing_start,
+                agent_id=self.social_agent_id,
+                model=str(model_name) if model_name is not None else None,
+                exception=type(e).__name__,
+                timeout_s=request_timeout,
+                retry_count=sdk_retries,
+            )
             raise
         finally:
             try:
@@ -287,10 +320,30 @@ class SocialAgent(ChatAgent):
         tool_call arguments, and surface the raw response when a parse
         error still isn't recoverable — ``json.loads`` in the base
         implementation gives no indication of what was actually returned."""
+        parse_started = timing_started()
+        emit_timing(
+            "camel.response_parse.start",
+            agent_id=self.social_agent_id,
+            response_type=type(response).__name__,
+        )
         self._repair_tool_call_arguments(response)
         try:
-            return super()._handle_batch_response(response)
+            result = super()._handle_batch_response(response)
+            emit_timing(
+                "camel.response_parse.finish",
+                start=parse_started,
+                agent_id=self.social_agent_id,
+                response_type=type(result).__name__,
+            )
+            return result
         except json.JSONDecodeError as e:
+            emit_timing(
+                "camel.response_parse.error",
+                start=parse_started,
+                agent_id=self.social_agent_id,
+                exception=type(e).__name__,
+                response_type=type(response).__name__,
+            )
             try:
                 choice = response.choices[0]
                 raw_tool_calls = [
@@ -316,7 +369,19 @@ class SocialAgent(ChatAgent):
 
     async def perform_action_by_llm(self):
         # Get environment observation:
+        observation_started = timing_started()
+        emit_timing(
+            "agent.environment_prompt.start",
+            agent_id=self.social_agent_id,
+        )
         env_prompt = await self.env.to_text_prompt()
+        emit_timing(
+            "agent.environment_prompt.finish",
+            start=observation_started,
+            agent_id=self.social_agent_id,
+            response_type=type(env_prompt).__name__,
+            prompt_chars=len(env_prompt or ""),
+        )
         locale = get_active_locale()
         lang_reminder = _t(
             "IMPORTANT: Perform all actions in English and write all content exclusively in English.",
@@ -334,11 +399,26 @@ class SocialAgent(ChatAgent):
                 f"action. Don't limit yourself to just one type of action. "
                 f"Here is your current environment: {env_prompt}"
                 f"{lang_suffix}"))
+        step_started = timing_started()
         try:
             agent_log.info(
-                f"Agent {self.social_agent_id} observing environment: "
-                f"{env_prompt}")
+                "Agent %s observing environment (prompt_chars=%s)",
+                self.social_agent_id,
+                len(env_prompt or ""),
+            )
+            emit_timing(
+                "camel.agent_step.start",
+                agent_id=self.social_agent_id,
+                timeout_s=getattr(self, "step_timeout", None),
+            )
             response = await self.astep(user_msg)
+            emit_timing(
+                "camel.agent_step.finish",
+                start=step_started,
+                agent_id=self.social_agent_id,
+                response_type=type(response).__name__,
+                timeout_s=getattr(self, "step_timeout", None),
+            )
             tool_calls_data = []
             for tool_call in response.info['tool_calls']:
                 action_name = tool_call.tool_name
@@ -363,6 +443,13 @@ class SocialAgent(ChatAgent):
 
                 return response
         except Exception as e:
+            emit_timing(
+                "camel.agent_step.error",
+                start=step_started,
+                agent_id=self.social_agent_id,
+                exception=type(e).__name__,
+                timeout_s=getattr(self, "step_timeout", None),
+            )
             agent_log.error(f"Agent {self.social_agent_id} error: {e}")
             # Emit error event
             try:
@@ -370,6 +457,35 @@ class SocialAgent(ChatAgent):
             except Exception:
                 pass
             return e
+
+    async def _aexecute_tool(self, tool_call_request):
+        """Time CAMEL tool execution without recording tool arguments."""
+        tool_started = timing_started()
+        tool_name = getattr(tool_call_request, "tool_name", None)
+        emit_timing(
+            "camel.tool_execution.start",
+            agent_id=self.social_agent_id,
+            tool_name=tool_name,
+        )
+        try:
+            result = await super()._aexecute_tool(tool_call_request)
+            emit_timing(
+                "camel.tool_execution.finish",
+                start=tool_started,
+                agent_id=self.social_agent_id,
+                tool_name=tool_name,
+                response_type=type(result).__name__,
+            )
+            return result
+        except Exception as exc:
+            emit_timing(
+                "camel.tool_execution.error",
+                start=tool_started,
+                agent_id=self.social_agent_id,
+                tool_name=tool_name,
+                exception=type(exc).__name__,
+            )
+            raise
 
     def _emit_decision_event(self, env_prompt, response, tool_calls_data, error=None):
         """Emit an agent_decision observability event to events.jsonl (best-effort)."""

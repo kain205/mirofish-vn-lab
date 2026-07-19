@@ -32,6 +32,7 @@ from wonderwall.social_platform.recsys import (rec_sys_personalized_twh,
                                           rec_sys_personalized_with_trace,
                                           rec_sys_random, rec_sys_reddit)
 from wonderwall.social_platform.typing import ActionType, RecsysType
+from wonderwall.timing import emit as emit_timing, started as timing_started
 
 # Create log directory if it doesn't exist
 log_dir = "./log"
@@ -177,11 +178,30 @@ class Platform:
                         params[second_param_name] = message
 
                     # Call the function with the parameters
+                    action_started = timing_started()
+                    emit_timing(
+                        "platform.action_handler.start",
+                        agent_id=agent_id,
+                        tool_name=action.value,
+                    )
                     result = await action_function(**params)
+                    emit_timing(
+                        "platform.action_handler.finish",
+                        start=action_started,
+                        agent_id=agent_id,
+                        tool_name=action.value,
+                        response_type=type(result).__name__,
+                    )
                     await self.channel.send_to((message_id, agent_id, result))
                 else:
                     raise ValueError(f"Action {action} is not supported")
             except Exception as _exc:
+                emit_timing(
+                    "platform.action_handler.error",
+                    agent_id=agent_id,
+                    tool_name=getattr(action, "value", str(action)),
+                    exception=type(_exc).__name__,
+                )
                 import logging as _logging
                 _logging.getLogger(__name__).error(
                     f"platform.running: error handling action {action!r}: {_exc}",

@@ -90,7 +90,6 @@ Please perform actions by tool calling.
                 user_profile = self.profile["other_info"]["user_profile"]
                 description_string = f"Your have profile: {user_profile}."
                 description = f"{name_string}\n{description_string}"
-                print(self.profile['other_info'])
                 description += (
                     f"You are a {self.profile['other_info']['gender']}, "
                     f"{self.profile['other_info']['age']} years old, with an MBTI "
